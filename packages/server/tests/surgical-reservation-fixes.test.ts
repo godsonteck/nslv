@@ -17,6 +17,7 @@ const mocks = vi.hoisted(() => ({
   paymentFindFirst: vi.fn(),
   folioFindFirst: vi.fn(),
   folioItemCreate: vi.fn(),
+  folioItemAggregate: vi.fn(),
   folioUpdate: vi.fn(),
   auditLogCreate: vi.fn(),
   userFindMany: vi.fn(),
@@ -79,6 +80,7 @@ describe('Surgical Reservation Fixes', () => {
       },
       folioItem: {
         create: mocks.folioItemCreate,
+        aggregate: mocks.folioItemAggregate,
       },
       cashRegister: {
         findUnique: vi.fn().mockResolvedValue({ id: 'register-1' }),
@@ -100,6 +102,12 @@ describe('Surgical Reservation Fixes', () => {
     vi.clearAllMocks();
     mocks.userFindMany.mockResolvedValue([]);
     mocks.notificationCreateMany.mockResolvedValue({ count: 0 });
+    // Reset implementations that individual tests override so state does not
+    // leak between describes (vi.clearAllMocks only clears call history).
+    mocks.folioFindFirst.mockReset();
+    mocks.folioFindFirst.mockResolvedValue(null);
+    mocks.folioItemAggregate.mockReset();
+    mocks.folioItemAggregate.mockResolvedValue({ _sum: { amount: 0 } });
     setupTx();
   });
 
@@ -508,6 +516,134 @@ describe('Surgical Reservation Fixes', () => {
         'user-1',
       );
       expect(updated.roomId).toBe('room-2');
+    });
+
+    it('13. shortening an in-house stay posts a net accommodation reduction to the open folio', async () => {
+      mocks.reservationFindUnique.mockResolvedValue({
+        id: 'res-1',
+        roomId: 'room-1',
+        status: 'CHECKED_IN',
+        checkInDate: new Date('2030-05-01'),
+        checkOutDate: new Date('2030-05-03'),
+        adults: 1,
+        children: 0,
+        discountAmount: 0,
+        taxAmount: 0,
+        totalAmount: 400,
+        depositAmount: 0,
+      });
+      mocks.paymentAggregate.mockResolvedValue({ _sum: { amount: 0 } });
+      mocks.folioFindFirst.mockResolvedValue({ id: 'folio-1' });
+      mocks.folioItemAggregate.mockResolvedValue({ _sum: { amount: -200 } });
+      mocks.reservationUpdate.mockImplementation(({ data }) => Promise.resolve({ id: 'res-1', ...data }));
+
+      const updated = await ReservationService.updateReservation(
+        'res-1',
+        { checkInDate: '2030-05-01', checkOutDate: '2030-05-02' },
+        'user-1',
+      );
+
+      expect(updated.totalAmount).toBe(200);
+      expect(mocks.folioItemCreate).toHaveBeenCalledWith({
+        data: expect.objectContaining({
+          folioId: 'folio-1',
+          type: 'ACCOMMODATION',
+          amount: -200,
+          referenceType: 'RESERVATION_AMENDMENT',
+        }),
+      });
+      expect(mocks.folioUpdate).toHaveBeenCalled();
+    });
+
+    it('14. a website booking required-deposit tracks the revised stay total', async () => {
+      mocks.reservationFindUnique.mockResolvedValue({
+        id: 'res-1',
+        roomId: 'room-1',
+        status: 'PENDING',
+        source: 'WEBSITE',
+        checkInDate: new Date('2030-05-01'),
+        checkOutDate: new Date('2030-05-03'),
+        adults: 1,
+        children: 0,
+        discountAmount: 0,
+        taxAmount: 0,
+        totalAmount: 400,
+        // 30% required deposit with no money recorded against it yet
+        depositAmount: 120,
+      });
+      mocks.paymentAggregate.mockResolvedValue({ _sum: { amount: 0 } });
+      mocks.reservationUpdate.mockImplementation(({ data }) => Promise.resolve({ id: 'res-1', ...data }));
+
+      const updated = await ReservationService.updateReservation(
+        'res-1',
+        { checkInDate: '2030-05-01', checkOutDate: '2030-05-04' },
+        'user-1',
+      );
+
+      expect(updated.totalAmount).toBe(600);
+      expect(Number(updated.depositAmount)).toBe(180);
+    });
+
+    it('15. an in-house early checkout may shorten below the collected deposit', async () => {
+      mocks.reservationFindUnique.mockResolvedValue({
+        id: 'res-1',
+        roomId: 'room-1',
+        status: 'CHECKED_IN',
+        checkInDate: new Date('2030-05-01'),
+        checkOutDate: new Date('2030-05-03'),
+        adults: 1,
+        children: 0,
+        discountAmount: 0,
+        taxAmount: 0,
+        totalAmount: 400,
+        depositAmount: 350,
+      });
+      // Guest already paid more than the 1-night revised total of 200.
+      mocks.paymentAggregate.mockResolvedValue({ _sum: { amount: 350 } });
+      mocks.folioFindFirst.mockResolvedValue({ id: 'folio-1' });
+      mocks.folioItemAggregate.mockResolvedValue({ _sum: { amount: -150 } });
+      mocks.reservationUpdate.mockImplementation(({ data }) => Promise.resolve({ id: 'res-1', ...data }));
+
+      const updated = await ReservationService.updateReservation(
+        'res-1',
+        { checkInDate: '2030-05-01', checkOutDate: '2030-05-02' },
+        'user-1',
+      );
+
+      expect(updated.totalAmount).toBe(200);
+      // Collected money is historical and must not be reduced by the edit.
+      expect(Number(updated.depositAmount)).toBe(350);
+    });
+
+    it('16. a website booking tax snapshot scales with the revised room subtotal', async () => {
+      mocks.reservationFindUnique.mockResolvedValue({
+        id: 'res-1',
+        roomId: 'room-1',
+        status: 'PENDING',
+        source: 'WEBSITE',
+        checkInDate: new Date('2030-05-01'),
+        checkOutDate: new Date('2030-05-03'),
+        adults: 1,
+        children: 0,
+        baseRate: 200,
+        discountAmount: 0,
+        // 2 nights x 200 = 400 room subtotal, 10% tax = 40
+        taxAmount: 40,
+        totalAmount: 440,
+        depositAmount: 132,
+      });
+      mocks.paymentAggregate.mockResolvedValue({ _sum: { amount: 0 } });
+      mocks.reservationUpdate.mockImplementation(({ data }) => Promise.resolve({ id: 'res-1', ...data }));
+
+      const updated = await ReservationService.updateReservation(
+        'res-1',
+        { checkInDate: '2030-05-01', checkOutDate: '2030-05-02' },
+        'user-1',
+      );
+
+      expect(updated.totalAmount).toBe(220);
+      expect(Number(updated.taxAmount)).toBe(20);
+      expect(Number(updated.depositAmount)).toBe(66);
     });
   });
 

@@ -239,12 +239,24 @@ export const PaymentsPage: React.FC = () => {
         lateFeeCharges += amt;
         lineDetails.push({ id: item.id, label: desc, amount: amt, isLateFee: true, category: 'Late Checkout' });
       } else if (String(item.type).toUpperCase() === 'ACCOMMODATION') {
+        // Stay amendments post a negative adjustment next to the original
+        // charge. Fold them together so the bill shows the current stay cost
+        // instead of an old gross amount plus a confusing credit line.
         accommodationCharges += amt;
-        lineDetails.push({ id: item.id, label: desc, amount: amt, isLateFee: false, category: 'Accommodation' });
       } else {
         otherCharges += amt;
         lineDetails.push({ id: item.id, label: desc, amount: amt, isLateFee: false, category: 'Other Charge' });
       }
+    }
+
+    if (Math.abs(accommodationCharges) > 0.005) {
+      lineDetails.unshift({
+        id: 'accommodation-net',
+        label: accommodationCharges >= 0 ? 'Accommodation — current stay' : 'Accommodation — current stay (reduction)',
+        amount: accommodationCharges,
+        isLateFee: false,
+        category: 'Accommodation',
+      });
     }
 
     if (lineDetails.length === 0 && Number(selectedStay.reservation?.totalAmount) > 0) {

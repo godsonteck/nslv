@@ -233,8 +233,8 @@ export const FrontDeskPage: React.FC = () => {
   })();
 
   /** Itemised folio breakdown for the checkout modal.
-   *  Charges (positive items) and payments-applied (negative items) are split
-   *  so staff see exactly what the payment covers before confirming. */
+   *  Accommodation lines are netted so a shortened stay shows one current
+   *  charge, while real payments/deposits are shown separately as credits. */
   const checkoutLineItems: { label: string; amount: number; type: string; voided?: boolean; isCredit?: boolean; unpaid?: boolean }[] =
     action?.type === 'out'
       ? (() => {
@@ -243,22 +243,53 @@ export const FrontDeskPage: React.FC = () => {
             (action.row.reservation?.folios || [])[0] ??
             null;
           const chargeItems: { label: string; amount: number; type: string }[] = [];
+          // A shortened stay posts a negative accommodation adjustment next to
+          // the original charge. Collapse the accommodation lines into a single
+          // net figure so the front desk sees the *current* stay cost instead of
+          // the old gross amount, and never mistake the reduction for a payment.
+          let accommodationNet = 0;
           let paymentsApplied = 0;
           if (folio?.items) {
             for (const item of folio.items) {
               if (item.voidedAt) continue;
               const amt = Number(item.amount);
-              const isPaymentEntry = ['PAYMENT', 'DEPOSIT'].includes(String(item.type).toUpperCase());
-              if (isPaymentEntry || amt < 0) {
+              const type = String(item.type).toUpperCase();
+              const referenceType = String(item.referenceType || '').toUpperCase();
+              const description = String(item.description || item.type || '');
+              const isPaymentEntry = ['PAYMENT', 'DEPOSIT'].includes(type)
+                || ['PAYMENT', 'DEPOSIT'].includes(referenceType);
+              const isLateFee = referenceType === 'CHECKOUT' || /late checkout/i.test(description);
+              if (isPaymentEntry) {
                 paymentsApplied += Math.abs(amt);
-              } else {
-                chargeItems.push({ label: item.description || item.type, amount: amt, type: item.type });
+              } else if (!isLateFee && type === 'ACCOMMODATION') {
+                accommodationNet += amt;
+              } else if (Math.abs(amt) > 0.005) {
+                // If a late fee is already on the ledger, let the live late-fee
+                // line below represent it so it is never counted twice.
+                if (isLateFee && activeLateInfo) continue;
+                chargeItems.push({
+                  label: description,
+                  amount: amt,
+                  type: isLateFee ? 'LATE_FEE_POSTED' : type,
+                });
               }
             }
           }
-          const lines: { label: string; amount: number; type: string; voided?: boolean; isCredit?: boolean; unpaid?: boolean }[] = [
-            ...chargeItems,
-          ];
+          const lines: { label: string; amount: number; type: string; voided?: boolean; isCredit?: boolean; unpaid?: boolean }[] = [];
+          if (Math.abs(accommodationNet) > 0.005) {
+            lines.push(
+              accommodationNet >= 0
+                ? { label: 'Accommodation — current stay', amount: accommodationNet, type: 'ACCOMMODATION' }
+                : { label: 'Accommodation — current stay (reduction)', amount: Math.abs(accommodationNet), type: 'ACCOMMODATION', isCredit: true },
+            );
+          }
+          for (const charge of chargeItems) {
+            lines.push(
+              charge.amount >= 0
+                ? charge
+                : { label: `${charge.label} (reduction)`, amount: Math.abs(charge.amount), type: charge.type, isCredit: true },
+            );
+          }
           // Existing payments already applied (deposits, part-payments, etc.)
           if (paymentsApplied > 0) {
             lines.push({ label: 'Payments already applied', amount: paymentsApplied, type: 'PAYMENTS_APPLIED', isCredit: true });
@@ -290,7 +321,7 @@ export const FrontDeskPage: React.FC = () => {
   const checkoutPaymentDescription = (() => {
     if (action?.type !== 'out') return '';
     const chargeItems = checkoutLineItems
-      .filter((l) => !l.isCredit && l.type !== 'LATE_FEE' && !l.voided);
+      .filter((l) => !l.isCredit && !/^LATE_FEE/.test(l.type) && !l.voided);
     const parts: string[] = [];
     if (chargeItems.length) {
       const roomTotal = chargeItems.reduce((s, i) => s + i.amount, 0);

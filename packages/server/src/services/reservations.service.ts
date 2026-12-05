@@ -204,15 +204,42 @@ export class ReservationService {
         if (finalChildren > room.roomType.maxChildren) {
           throw new AppError(`Room type allows a maximum of ${room.roomType.maxChildren} child${room.roomType.maxChildren === 1 ? '' : 'ren'}.`, 400, 'EXCEEDS_CHILD_CAPACITY');
         }
-        const totalAmount = Math.max(0, Number(room.roomType.basePrice) * nights - Number(reservation.discountAmount) + Number(reservation.taxAmount));
+        const baseRate = Number(room.roomType.basePrice);
+        const oldNights = Math.max(1, Math.ceil((reservation.checkOutDate.getTime() - reservation.checkInDate.getTime()) / (1000 * 60 * 60 * 24)));
+        const oldRoomSubtotal = (Number(reservation.baseRate) || baseRate) * oldNights;
+        // Website bookings store tax as a flat snapshot of the configured rate.
+        // Keep that effective rate when the dates change so the revised total is
+        // not overstated by tax on nights the guest no longer stays.
+        let taxAmount = Number(reservation.taxAmount);
+        if (reservation.source === BookingSource.WEBSITE && taxAmount > 0 && oldRoomSubtotal > 0) {
+          taxAmount = Math.round(baseRate * nights * (taxAmount / oldRoomSubtotal) * 100) / 100;
+        }
+        const totalAmount = Math.max(0, baseRate * nights - Number(reservation.discountAmount) + taxAmount);
         const deposits = await tx.payment.aggregate({
           where: { reservationId: id, type: 'DEPOSIT', status: 'COMPLETED', voidedAt: null }, _sum: { amount: true },
         });
-        if (Number(deposits._sum.amount || 0) > totalAmount) {
+        const recordedDepositTotal = Number(deposits._sum.amount || 0);
+        // An in-house guest may legitimately shorten their stay below what was
+        // already deposited. Let the edit through so the desk can check them out
+        // and refund the credit; only unstarted bookings are hard-blocked.
+        if (!isActiveStay && recordedDepositTotal > totalAmount) {
           throw new AppError('This change would make completed deposits exceed the revised reservation total.', 409, 'DEPOSIT_EXCEEDS_TOTAL');
         }
+
+        // A reservation's `depositAmount` is either money actually collected
+        // (has matching Payment rows) or the deposit *expected* from a website
+        // booking (no Payment rows until staff verify it). Only the latter is a
+        // live target, so keep the same percentage of the revised stay total;
+        // collected deposits are historical records and must not move.
+        let depositAmount = Number(reservation.depositAmount || 0);
+        const previousTotal = Number(reservation.totalAmount || 0);
+        if (recordedDepositTotal === 0 && depositAmount > 0 && previousTotal > 0) {
+          depositAmount = Math.min(totalAmount, Math.round(totalAmount * (depositAmount / previousTotal) * 100) / 100);
+        }
+
         let folio: any = null;
-        const adjustment = totalAmount - Number(reservation.totalAmount);
+        const previousAccommodation = Number(reservation.totalAmount);
+        const adjustment = Math.round((totalAmount - previousAccommodation) * 100) / 100;
         if (isActiveStay && adjustment !== 0) {
           folio = await tx.folio.findFirst({ where: { reservationId: id, status: 'OPEN' } });
           if (!folio) throw new AppError('The active stay has no open folio to adjust.', 409, 'OPEN_FOLIO_REQUIRED');
@@ -220,10 +247,17 @@ export class ReservationService {
             data: {
               folioId: folio.id, type: 'ACCOMMODATION',
               description: adjustment > 0 ? 'Accommodation extension' : 'Accommodation stay reduction',
-              amount: adjustment, quantity: 1, unitPrice: adjustment, department: 'FRONT_DESK', postedBy: updatedBy,
+              amount: adjustment, quantity: 1, unitPrice: adjustment, department: 'FRONT_DESK',
+              referenceType: 'RESERVATION_AMENDMENT', postedBy: updatedBy,
             },
           });
-          await tx.folio.update({ where: { id: folio.id }, data: { balance: { increment: adjustment } } });
+          // Re-derive the cached balance from the ledger instead of blindly
+          // incrementing it, so any earlier drift is healed and the folio the
+          // front desk charges at check-out always matches the revised stay.
+          const ledger = await tx.folioItem.aggregate({
+            where: { folioId: folio.id, voidedAt: null }, _sum: { amount: true },
+          });
+          await tx.folio.update({ where: { id: folio.id }, data: { balance: new Prisma.Decimal(ledger._sum.amount || 0) } });
         }
         const updated = await tx.reservation.update({
           where: { id },
@@ -231,7 +265,7 @@ export class ReservationService {
             roomId, checkInDate: checkIn, checkOutDate: checkOut,
             adults: data.adults ?? reservation.adults, children: data.children ?? reservation.children,
             source: (data.source as BookingSource) ?? reservation.source, specialRequests: data.specialRequests,
-            notes: data.notes, baseRate: room.roomType.basePrice, totalAmount,
+            notes: data.notes, baseRate: room.roomType.basePrice, totalAmount, taxAmount, depositAmount,
           },
           include: { room: { include: { roomType: true } }, guests: { include: { guest: true } }, folios: true },
         });
@@ -246,7 +280,7 @@ export class ReservationService {
         await AuditService.logInTransaction(tx, {
           userId: updatedBy, action: 'reservation.updated', resource: 'reservation', resourceId: id,
           beforeData: { roomId: reservation.roomId, checkInDate: reservation.checkInDate.toISOString(), checkOutDate: reservation.checkOutDate.toISOString(), adults: reservation.adults, children: reservation.children, totalAmount: reservation.totalAmount.toString() },
-          afterData: { roomId, checkInDate: checkIn.toISOString(), checkOutDate: checkOut.toISOString(), adults: updated.adults, children: updated.children, totalAmount: updated.totalAmount.toString(), folioAccommodationAdjustment: isActiveStay ? adjustment : undefined },
+          afterData: { roomId, checkInDate: checkIn.toISOString(), checkOutDate: checkOut.toISOString(), adults: updated.adults, children: updated.children, totalAmount: updated.totalAmount.toString(), depositAmount: updated.depositAmount.toString(), folioAccommodationAdjustment: isActiveStay ? adjustment : undefined },
         });
         return updated;
       }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
