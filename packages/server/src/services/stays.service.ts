@@ -124,6 +124,12 @@ export class StayService {
                 payments: true,
               },
             },
+            // Reservation-level payments (may not be credited onto the folio
+            // yet) so the desk can see money already collected for this stay.
+            payments: {
+              where: { status: 'COMPLETED', voidedAt: null, type: { in: ['DEPOSIT', 'PAYMENT'] } },
+              select: { id: true, amount: true, type: true, status: true, folioId: true, method: true, reference: true },
+            },
           },
         },
       },
@@ -199,7 +205,16 @@ export class StayService {
       const validPayments = rawPayments.filter(
         (p: any) => (!p.status || p.status === 'COMPLETED') && !p.voidedAt && p.type !== 'REFUND',
       );
-      const totalPaid = validPayments.reduce((sum, p) => sum + Number(p.amount), 0);
+      // Money recorded against the reservation but not yet credited onto this
+      // folio (folioId still null) counts as paid for display/balance purposes;
+      // checkout materializes it onto the ledger before settling.
+      const creditedRefIds = new Set(
+        (folio?.items || []).filter((i: any) => !i.voidedAt && i.referenceId).map((i: any) => i.referenceId),
+      );
+      const uncreditedReservationPaid = (stay.reservation?.payments || [])
+        .filter((p: any) => !p.voidedAt && p.folioId == null && !creditedRefIds.has(p.id))
+        .reduce((sum: number, p: any) => sum + Number(p.amount || 0), 0);
+      const totalPaid = validPayments.reduce((sum, p) => sum + Number(p.amount), 0) + uncreditedReservationPaid;
 
       let cashPaid = 0;
       let momoPaid = 0;
@@ -701,36 +716,17 @@ export class StayService {
             postedBy: data.checkedInBy,
           },
         });
-
-        // Deposits collected before arrival have no folio yet.  Materialise
-        // their immutable payment history into the new folio so the cached
-        // balance and the ledger agree from the first moment of the stay.
-        const depositActivity = await tx.payment.findMany({
-          where: {
-            reservationId: reservation.id,
-            status: 'COMPLETED',
-            voidedAt: null,
-            OR: [
-              { type: 'DEPOSIT' },
-              { type: 'REFUND', originalPayment: { type: 'DEPOSIT' } },
-            ],
-          },
-          select: { id: true, type: true, amount: true, method: true, reference: true },
-        });
-        for (const activity of depositActivity) {
-          const amount = new Prisma.Decimal(activity.amount);
-          const isDeposit = activity.type === 'DEPOSIT';
-          await tx.folioItem.create({ data: {
-            folioId: folio.id, type: isDeposit ? 'DEPOSIT' : 'REFUND',
-            description: `${isDeposit ? 'Deposit collected' : 'Deposit refunded'} (${activity.method}${activity.reference ? ` · ${activity.reference}` : ''})`,
-            amount: isDeposit ? amount.negated() : amount, quantity: 1,
-            unitPrice: isDeposit ? amount.negated() : amount, department: 'FRONT_DESK',
-            referenceId: activity.id, referenceType: isDeposit ? 'PAYMENT' : 'REFUND', postedBy: data.checkedInBy,
-          } });
-          await tx.payment.update({ where: { id: activity.id }, data: { folioId: folio.id } });
-          await tx.folio.update({ where: { id: folio.id }, data: { balance: isDeposit ? { decrement: amount } : { increment: amount } } });
-        }
       }
+
+      // Deposits and prepayments collected before arrival have no folio yet.
+      // Materialise their immutable payment history onto the folio so the
+      // cached balance and the ledger agree from the first moment of the stay
+      // (also heals a reused folio whose credits were never posted).
+      await FolioService.materializeUncreditedReservationPayments(tx, {
+        reservationId: reservation.id,
+        folioId: folio.id,
+        postedBy: data.checkedInBy,
+      });
 
       await AuditService.logInTransaction(tx, {
         userId: data.checkedInBy,
@@ -1431,6 +1427,17 @@ export class StayService {
           }
           // If chargeLateCheckoutFee is undefined/null (not provided), the late fee is
           // simply not posted. No charge, no waiver record — clean slate.
+        }
+        // Credit any payments recorded against this reservation that never
+        // reached the folio (e.g. a deposit collected before arrival or
+        // recorded while the stay was being shortened) before settling, so
+        // the guest is only ever charged the true outstanding balance.
+        if (folio) {
+          await FolioService.materializeUncreditedReservationPayments(tx, {
+            reservationId: reservation.id,
+            folioId: folio.id,
+            postedBy: data.checkedOutBy,
+          });
         }
         const ledger = folio
           ? await tx.folioItem.aggregate({ where: { folioId: folio.id, voidedAt: null }, _sum: { amount: true } })

@@ -196,6 +196,26 @@ export const FrontDeskPage: React.FC = () => {
 
   const activeLateInfo = action?.type === 'out' ? getLateInfo(action.row) : null;
 
+  /** Money already collected against this reservation that is not credited on
+   *  the open folio yet (e.g. a deposit recorded before check-in that never
+   *  materialized). The server credits these onto the folio at checkout, so
+   *  the modal must show them as already applied to display the true amount due. */
+  const uncreditedReservationCredits = (row: any, folio: any): number => {
+    if (!row || !folio) return 0;
+    const creditedRefIds = new Set(
+      (folio.items || []).filter((i: any) => !i.voidedAt && i.referenceId).map((i: any) => i.referenceId),
+    );
+    return (row.reservation?.payments || [])
+      .filter(
+        (p: any) =>
+          ['DEPOSIT', 'PAYMENT'].includes(String(p.type || '').toUpperCase())
+          && (!p.voidedAt)
+          && (!p.folioId || p.folioId === folio.id)
+          && !creditedRefIds.has(p.id),
+      )
+      .reduce((sum: number, p: any) => sum + Number(p.amount || 0), 0);
+  };
+
   /** Group bookings post their deposit to the lead room. Mirror the server's
    *  netting so staff see the amount that will actually be collected for this
    *  room, not the gross folio debt that group credit already covers. */
@@ -229,7 +249,7 @@ export const FrontDeskPage: React.FC = () => {
     const ledger = (folio?.items || [])
       .filter((item: any) => !item.voidedAt)
       .reduce((sum: number, item: any) => sum + Number(item.amount || 0), 0);
-    return Math.max(0, -(ledger + fee));
+    return Math.max(0, -(ledger - uncreditedReservationCredits(row, folio) + fee));
   })();
 
   /** Itemised folio breakdown for the checkout modal.
@@ -290,7 +310,10 @@ export const FrontDeskPage: React.FC = () => {
                 : { label: `${charge.label} (reduction)`, amount: Math.abs(charge.amount), type: charge.type, isCredit: true },
             );
           }
-          // Existing payments already applied (deposits, part-payments, etc.)
+          // Existing payments already applied (deposits, part-payments, etc.),
+          // including reservation payments not yet credited onto the folio —
+          // the server materializes those at checkout before settling.
+          paymentsApplied += uncreditedReservationCredits(action.row, folio);
           if (paymentsApplied > 0) {
             lines.push({ label: 'Payments already applied', amount: paymentsApplied, type: 'PAYMENTS_APPLIED', isCredit: true });
           }

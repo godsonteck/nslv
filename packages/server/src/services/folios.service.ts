@@ -33,6 +33,98 @@ export class FolioService {
     return new Prisma.Decimal(result._sum.amount || 0);
   }
 
+  /**
+   * Credit every completed payment recorded against a reservation that is not
+   * yet on its folio (deposits collected at booking time, prepayments recorded
+   * before a folio existed, or rows whose folio item was never written).
+   *
+   * Idempotent and safe to call repeatedly: a payment counts as credited once
+   * a non-voided folio item references it on this folio, and payments already
+   * credited to a *different* folio (e.g. moved by group reallocation) are
+   * never credited twice. Returns the net amount materialized (money received
+   * positive, refunds negative) during this call. The folio's cached balance
+   * is re-derived from the ledger afterwards.
+   */
+  static async materializeUncreditedReservationPayments(
+    tx: Prisma.TransactionClient,
+    params: { reservationId: string; folioId: string; postedBy: string },
+  ): Promise<number> {
+    const { reservationId, folioId, postedBy } = params;
+    const payments = (await tx.payment?.findMany?.({
+      where: {
+        reservationId,
+        status: 'COMPLETED',
+        voidedAt: null,
+        OR: [
+          { type: { in: ['DEPOSIT', 'PAYMENT'] } },
+          { type: 'REFUND', originalPayment: { type: { in: ['DEPOSIT', 'PAYMENT'] } } },
+        ],
+      },
+      select: {
+        id: true, type: true, amount: true, method: true, reference: true, folioId: true,
+        originalPayment: { select: { type: true } },
+      },
+      orderBy: { processedAt: 'asc' },
+    })) || [];
+    if (!payments.length) return 0;
+
+    const creditedItems = (await tx.folioItem?.findMany?.({
+      where: {
+        folioId, voidedAt: null,
+        referenceId: { in: payments.map((p) => p.id) },
+        referenceType: { in: ['PAYMENT', 'REFUND'] },
+      },
+      select: { referenceId: true },
+    })) || [];
+    const creditedIds = new Set(creditedItems.map((item) => item.referenceId).filter(Boolean) as string[]);
+
+    let netReceived = 0;
+    let materialized = 0;
+    for (const payment of payments) {
+      if (creditedIds.has(payment.id)) continue;
+      // Credited to another folio already (e.g. group reallocation moved it):
+      // never double-credit the money onto this folio.
+      if (payment.folioId && payment.folioId !== folioId) continue;
+
+      const amount = new Prisma.Decimal(payment.amount);
+      const isRefund = payment.type === 'REFUND';
+      const signedAmount = isRefund ? amount : amount.negated();
+      const refSuffix = payment.reference ? ` · ${payment.reference}` : '';
+      await tx.folioItem.create({
+        data: {
+          folioId,
+          type: isRefund ? 'REFUND' : payment.type === 'PAYMENT' ? 'PAYMENT' : 'DEPOSIT',
+          description: isRefund
+            ? `${payment.originalPayment?.type === 'DEPOSIT' ? 'Deposit refunded' : 'Payment refunded'} (${payment.method}${refSuffix})`
+            : payment.type === 'PAYMENT'
+              ? `Payment received (${payment.method}${refSuffix})`
+              : `Deposit collected (${payment.method}${refSuffix})`,
+          amount: signedAmount, quantity: 1, unitPrice: signedAmount,
+          department: 'FRONT_DESK',
+          referenceId: payment.id,
+          referenceType: isRefund ? 'REFUND' : 'PAYMENT',
+          postedBy,
+        },
+      });
+      if (payment.folioId !== folioId) {
+        await tx.payment.update({ where: { id: payment.id }, data: { folioId } });
+      }
+      netReceived += isRefund ? -amount.toNumber() : amount.toNumber();
+      materialized += 1;
+    }
+
+    if (materialized > 0) {
+      const ledger = await tx.folioItem.aggregate({
+        where: { folioId, voidedAt: null }, _sum: { amount: true },
+      });
+      await tx.folio.update({
+        where: { id: folioId },
+        data: { balance: new Prisma.Decimal(ledger._sum.amount || 0) },
+      });
+    }
+    return netReceived;
+  }
+
   /** Detect cache drift without rewriting any historical transaction. */
   static async reconcileFolio(folioId: string) {
     const folio = await prisma.folio.findUnique({ where: { id: folioId } });

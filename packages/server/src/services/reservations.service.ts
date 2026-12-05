@@ -9,6 +9,7 @@ import { randomBytes } from 'node:crypto';
 import { AppError } from '../middleware/error';
 import { AuditService } from './audit.service';
 import { PaymentService } from './payments.service';
+import { FolioService } from './folios.service';
 import { NotificationService } from './notification.service';
 import { PERMISSIONS } from '@nslv/shared';
 
@@ -240,24 +241,34 @@ export class ReservationService {
         let folio: any = null;
         const previousAccommodation = Number(reservation.totalAmount);
         const adjustment = Math.round((totalAmount - previousAccommodation) * 100) / 100;
-        if (isActiveStay && adjustment !== 0) {
+        if (isActiveStay) {
           folio = await tx.folio.findFirst({ where: { reservationId: id, status: 'OPEN' } });
-          if (!folio) throw new AppError('The active stay has no open folio to adjust.', 409, 'OPEN_FOLIO_REQUIRED');
-          await tx.folioItem.create({
-            data: {
-              folioId: folio.id, type: 'ACCOMMODATION',
-              description: adjustment > 0 ? 'Accommodation extension' : 'Accommodation stay reduction',
-              amount: adjustment, quantity: 1, unitPrice: adjustment, department: 'FRONT_DESK',
-              referenceType: 'RESERVATION_AMENDMENT', postedBy: updatedBy,
-            },
-          });
-          // Re-derive the cached balance from the ledger instead of blindly
-          // incrementing it, so any earlier drift is healed and the folio the
-          // front desk charges at check-out always matches the revised stay.
-          const ledger = await tx.folioItem.aggregate({
-            where: { folioId: folio.id, voidedAt: null }, _sum: { amount: true },
-          });
-          await tx.folio.update({ where: { id: folio.id }, data: { balance: new Prisma.Decimal(ledger._sum.amount || 0) } });
+          if (!folio && adjustment !== 0) throw new AppError('The active stay has no open folio to adjust.', 409, 'OPEN_FOLIO_REQUIRED');
+          if (folio) {
+            if (adjustment !== 0) {
+              await tx.folioItem.create({
+                data: {
+                  folioId: folio.id, type: 'ACCOMMODATION',
+                  description: adjustment > 0 ? 'Accommodation extension' : 'Accommodation stay reduction',
+                  amount: adjustment, quantity: 1, unitPrice: adjustment, department: 'FRONT_DESK',
+                  referenceType: 'RESERVATION_AMENDMENT', postedBy: updatedBy,
+                },
+              });
+            }
+            // Credit any payments recorded against this reservation that never
+            // reached the folio, and re-derive the cached balance from the
+            // ledger, so the folio the front desk charges at check-out always
+            // matches the revised stay and money already collected.
+            await FolioService.materializeUncreditedReservationPayments(tx, {
+              reservationId: id, folioId: folio.id, postedBy: updatedBy,
+            });
+            if (adjustment !== 0) {
+              const ledger = await tx.folioItem.aggregate({
+                where: { folioId: folio.id, voidedAt: null }, _sum: { amount: true },
+              });
+              await tx.folio.update({ where: { id: folio.id }, data: { balance: new Prisma.Decimal(ledger._sum.amount || 0) } });
+            }
+          }
         }
         const updated = await tx.reservation.update({
           where: { id },
